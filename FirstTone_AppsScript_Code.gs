@@ -674,9 +674,9 @@ function savePerson(payload) {
       JSON.stringify(payload.examRecords || []), payload.lessonDay || '', JSON.stringify(payload.monthStatus || {}), payload.lessonTime || '',
       payload.lessonDuration || 0, payload.durationOverride ? true : false, payload.parentWa || '', payload.distanceKm || 0, payload.address || '',
       payload.createdAt || '', payload.upgrades === undefined ? '__KEEP__' : JSON.stringify(payload.upgrades || [])];
+    else rowArr = [id, payload.name];
     // The teacher-change history column only exists after migrateAddStudentTeacherChangesColumn has been run.
     if (payload.type === 'student' && headers.indexOf('teacherChanges') > -1) rowArr.push(payload.teacherChanges === undefined ? '__KEEP__' : JSON.stringify(payload.teacherChanges || []));
-    else rowArr = [id, payload.name];
 
     const foundRow = findRowIndexByKey(sh, idCol, id);
     // A client that doesn't send the upgrade history (an older cached page) must not wipe it.

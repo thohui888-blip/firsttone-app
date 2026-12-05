@@ -42,7 +42,8 @@ const SHEET_NAMES = {
   BILLERS: 'Billers',
   AUDIT_LOG: 'AuditLog',
   BANK_TXNS: 'BankTxns',
-  PAYER_ALIASES: 'PayerAliases'
+  PAYER_ALIASES: 'PayerAliases',
+  PENDING_PAYMENTS: 'PendingPayments'
 };
 
 const SHEET_HEADERS = {
@@ -61,7 +62,8 @@ const SHEET_HEADERS = {
   Billers: ['id', 'name', 'style', 'category', 'refNo', 'payeeName', 'bankName', 'bankAccount'],
   AuditLog: ['ts', 'entity', 'entityId', 'field', 'oldValue', 'newValue', 'by', 'reason'],
   BankTxns: ['id', 'key', 'date', 'text', 'detail', 'type', 'amount', 'balance', 'month', 'status', 'matches', 'note', 'auto'],
-  PayerAliases: ['id', 'name', 'studentIds', 'teacherId']
+  PayerAliases: ['id', 'name', 'studentIds', 'teacherId'],
+  PendingPayments: ['id', 'createdAt', 'fileId', 'fileName', 'bankRef', 'payDate', 'amount', 'payerText', 'lines', 'flags', 'status', 'decidedAt', 'invoiceNos']
 };
 
 // ── ENTRY POINTS ─────────────────────────────────────────────────────────────
@@ -100,6 +102,9 @@ function doPost(e) {
       case 'editInvoice': result = editInvoice(payload); break;
       case 'saveBankTxns': result = saveBankTxns(payload); break;
       case 'saveAlias': result = saveAlias(payload); break;
+      case 'savePending': result = savePending(payload); break;
+      case 'updatePending': result = updatePending(payload); break;
+      case 'moveReceiptFile': result = moveReceiptFile(payload); break;
       default: return jsonOut({ success: false, error: 'Unknown action: ' + action });
     }
     return jsonOut({ success: true, data: result });
@@ -363,7 +368,18 @@ function getAllData() {
     }));
   })();
 
-  return { settings, staff, teachers, students, items, invoices, writeoffs, attendance, expenses, commissionVouchers, billers, auditLog, bankTxns, payerAliases };
+  const pendingPayments = (function () {
+    if (!sheet(SHEET_NAMES.PENDING_PAYMENTS)) return [];
+    const parse = (v, d) => { try { return v ? JSON.parse(v) : d; } catch (e) { return d; } };
+    return sheetToObjects(SHEET_NAMES.PENDING_PAYMENTS).map(r => ({
+      id: String(r.id), createdAt: Number(r.createdAt) || 0, fileId: String(r.fileId || ''), fileName: String(r.fileName || ''),
+      bankRef: String(r.bankRef || ''), payDate: Number(r.payDate) || 0, amount: Number(r.amount) || 0, payerText: String(r.payerText || ''),
+      lines: parse(r.lines, []), flags: parse(r.flags, []), status: String(r.status || 'pending'), decidedAt: Number(r.decidedAt) || 0,
+      invoiceNos: parse(r.invoiceNos, [])
+    }));
+  })();
+
+  return { settings, staff, teachers, students, items, invoices, writeoffs, attendance, expenses, commissionVouchers, billers, auditLog, bankTxns, payerAliases, pendingPayments };
 }
 
 // ── WRITE ACTIONS ─────────────────────────────────────────────────────────────
@@ -1507,4 +1523,79 @@ function migrateAddVoucherSnapshotColumn() {
   sh.getRange(1, insertAt).setValue('snapshot');
   SpreadsheetApp.flush();
   Logger.log('Migration complete — snapshot column added to CommissionVouchers.');
+}
+
+// ── Parents' payment receipts (read from the Google Drive folder, confirmed in the app) ─────────────
+// A nightly job reads new receipts and sends one row per receipt here; the app lists the "pending" rows and
+// the admin confirms them (which creates the invoices) or rejects them. File id and bank reference are unique,
+// so the same receipt can never be queued twice.
+function savePending(payload) {
+  return withLock(() => {
+    const sh = sheet(SHEET_NAMES.PENDING_PAYMENTS);
+    const headers = SHEET_HEADERS.PendingPayments;
+    const col = n => headers.indexOf(n);
+    const last = sh.getLastRow();
+    const data = last > 1 ? sh.getRange(2, 1, last - 1, headers.length).getValues() : [];
+    const seenFile = {}, seenRef = {}, seenId = {};
+    data.forEach(r => {
+      if (r[col('fileId')]) seenFile[String(r[col('fileId')])] = true;
+      if (r[col('bankRef')]) seenRef[String(r[col('bankRef')]).trim().toLowerCase()] = true;
+      seenId[String(r[col('id')])] = true;
+    });
+    const fresh = [], skipped = [];
+    (payload.rows || []).forEach(r => {
+      const ref = String(r.bankRef || '').trim().toLowerCase();
+      if ((r.fileId && seenFile[String(r.fileId)]) || (ref && seenRef[ref]) || (r.id && seenId[String(r.id)])) { skipped.push(r.fileName || r.id); return; }
+      if (r.fileId) seenFile[String(r.fileId)] = true;
+      if (ref) seenRef[ref] = true;
+      const id = r.id || Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+      fresh.push([id, r.createdAt || Date.now(), r.fileId || '', r.fileName || '', r.bankRef || '', r.payDate || 0, r.amount || 0, r.payerText || '',
+        JSON.stringify(r.lines || []), JSON.stringify(r.flags || []), r.status || 'pending', r.decidedAt || '', JSON.stringify(r.invoiceNos || [])]);
+    });
+    if (fresh.length) {
+      const start = sh.getLastRow() + 1;
+      // File ids and bank references must stay text (long digit strings would turn into numbers).
+      ['fileId', 'bankRef', 'id'].forEach(n => sh.getRange(start, col(n) + 1, fresh.length, 1).setNumberFormat('@'));
+      sh.getRange(start, 1, fresh.length, headers.length).setValues(fresh);
+    }
+    return { ok: true, added: fresh.length, skipped: skipped.length };
+  });
+}
+
+function updatePending(payload) {
+  return withLock(() => {
+    const sh = sheet(SHEET_NAMES.PENDING_PAYMENTS);
+    const headers = SHEET_HEADERS.PendingPayments;
+    const row = findRowIndexByKey(sh, headers.indexOf('id'), payload.id);
+    if (row < 0) return { ok: false, error: 'not found' };
+    const set = (name, v) => sh.getRange(row, headers.indexOf(name) + 1).setValue(v);
+    if (payload.status !== undefined) set('status', payload.status);
+    if (payload.decidedAt !== undefined) set('decidedAt', payload.decidedAt);
+    if (payload.invoiceNos !== undefined) set('invoiceNos', JSON.stringify(payload.invoiceNos));
+    if (payload.lines !== undefined) set('lines', JSON.stringify(payload.lines));
+    return { ok: true };
+  });
+}
+
+// Moves a receipt into the "Recorded" folder once it has been booked. Runs as the sheet's owner, so it may move
+// files that were uploaded from a phone (the Drive connector used by the nightly job is not allowed to).
+function moveReceiptFile(payload) {
+  try {
+    const file = DriveApp.getFileById(String(payload.fileId));
+    file.moveTo(DriveApp.getFolderById(String(payload.folderId)));
+    return { ok: true };
+  } catch (e) { return { ok: false, error: String(e) }; }
+}
+
+// One-time: creates the PendingPayments sheet. Safe to run more than once.
+function migrateAddPendingPaymentsSheet() {
+  const spreadsheet = ss();
+  let sh = spreadsheet.getSheetByName(SHEET_NAMES.PENDING_PAYMENTS);
+  if (sh) { Logger.log('PendingPayments sheet already exists — nothing to do.'); return; }
+  sh = spreadsheet.insertSheet(SHEET_NAMES.PENDING_PAYMENTS);
+  const headers = SHEET_HEADERS.PendingPayments;
+  sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+  sh.setFrozenRows(1);
+  ['id', 'fileId', 'bankRef'].forEach(n => sh.getRange(2, headers.indexOf(n) + 1, sh.getMaxRows() - 1, 1).setNumberFormat('@'));
+  Logger.log('Migration complete — PendingPayments sheet created.');
 }

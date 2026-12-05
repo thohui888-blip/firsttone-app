@@ -816,6 +816,14 @@ function saveCommissionVoucher(payload) {
     const teacherIdCol = headers.indexOf('teacherId');
     const monthKeyCol = headers.indexOf('monthKey');
     const voucherNoCol = headers.indexOf('voucherNo');
+    // Cancel an issued voucher (e.g. issued by mistake, nothing paid yet): removes the row so the
+    // teacher+month goes back to "not issued". The matching Cash Flow expense is removed separately
+    // via saveExpense {deleted:true}.
+    if (payload.deleted) {
+      const row = findRowIndexByKey(sh, idCol, payload.id);
+      if (row > -1) sh.deleteRow(row);
+      return { ok: true, deleted: row > -1 };
+    }
     // The frontend's local cache can be stale right after a fire-and-forget sync
     // (e.g. two saves close together, or a reload before the first one lands) —
     // if that happens it may send a freshly-generated id/voucherNo believing this is

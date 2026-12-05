@@ -50,7 +50,7 @@ const SHEET_HEADERS = {
   Settings: ['staffPIN', 'adminPIN', 'lowStockThreshold', 'supplierName', 'supplierWA', 'supplierNotes', 'holidays', 'directorPhone'],
   Staff: ['id', 'name'],
   Teachers: ['id', 'name', 'notes', 'courseCode', 'commissionRate', 'bankName', 'bankAccount', 'icNumber', 'wa', 'nickname'],
-  Students: ['id', 'name', 'teacherId', 'notes', 'monthlyFee', 'ageGroup', 'instrument', 'grade', 'icNumber', 'feeOverride', 'examRecords', 'lessonDay', 'monthStatus', 'lessonTime', 'lessonDuration', 'durationOverride', 'parentWa', 'distanceKm', 'address', 'createdAt', 'upgrades'],
+  Students: ['id', 'name', 'teacherId', 'notes', 'monthlyFee', 'ageGroup', 'instrument', 'grade', 'icNumber', 'feeOverride', 'examRecords', 'lessonDay', 'monthStatus', 'lessonTime', 'lessonDuration', 'durationOverride', 'parentWa', 'distanceKm', 'address', 'createdAt', 'upgrades', 'teacherChanges'],
   Items: ['barcode', 'name', 'type', 'category', 'itemNo', 'tags', 'price', 'cost', 'qty', 'alertOn', 'createdAt'],
   Invoices: ['id', 'no', 'date', 'buyerType', 'buyerId', 'teacherId', 'staffId', 'total', 'discount', 'paid', 'status'],
   InvoiceItems: ['invoiceId', 'barcode', 'name', 'originalPrice', 'discounted', 'type', 'month'],
@@ -250,7 +250,8 @@ function getAllData() {
     distanceKm: Number(r.distanceKm) || 0,
     address: r.address || '',
     createdAt: Number(r.createdAt) || 0,
-    upgrades: (function () { try { return r.upgrades ? JSON.parse(r.upgrades) : []; } catch (e) { return []; } })()
+    upgrades: (function () { try { return r.upgrades ? JSON.parse(r.upgrades) : []; } catch (e) { return []; } })(),
+    teacherChanges: (function () { try { return r.teacherChanges ? JSON.parse(r.teacherChanges) : []; } catch (e) { return []; } })()
   }));
 
   const itemRows = sheetToObjects(SHEET_NAMES.ITEMS);
@@ -673,13 +674,17 @@ function savePerson(payload) {
       JSON.stringify(payload.examRecords || []), payload.lessonDay || '', JSON.stringify(payload.monthStatus || {}), payload.lessonTime || '',
       payload.lessonDuration || 0, payload.durationOverride ? true : false, payload.parentWa || '', payload.distanceKm || 0, payload.address || '',
       payload.createdAt || '', payload.upgrades === undefined ? '__KEEP__' : JSON.stringify(payload.upgrades || [])];
+    // The teacher-change history column only exists after migrateAddStudentTeacherChangesColumn has been run.
+    if (payload.type === 'student' && headers.indexOf('teacherChanges') > -1) rowArr.push(payload.teacherChanges === undefined ? '__KEEP__' : JSON.stringify(payload.teacherChanges || []));
     else rowArr = [id, payload.name];
 
     const foundRow = findRowIndexByKey(sh, idCol, id);
     // A client that doesn't send the upgrade history (an older cached page) must not wipe it.
-    if (payload.type === 'student' && rowArr[rowArr.length - 1] === '__KEEP__') {
-      const upCol = headers.indexOf('upgrades');
-      rowArr[rowArr.length - 1] = foundRow > -1 && upCol > -1 ? sh.getRange(foundRow, upCol + 1).getValue() : '';
+    if (payload.type === 'student') {
+      ['upgrades', 'teacherChanges'].forEach(function (colName) {
+        const ci = headers.indexOf(colName);
+        if (ci > -1 && rowArr[ci] === '__KEEP__') rowArr[ci] = foundRow > -1 ? sh.getRange(foundRow, ci + 1).getValue() : '';
+      });
     }
     let targetRow;
     if (foundRow > -1) { sh.getRange(foundRow, 1, 1, rowArr.length).setValues([rowArr]); targetRow = foundRow; }
@@ -1598,4 +1603,36 @@ function migrateAddPendingPaymentsSheet() {
   sh.setFrozenRows(1);
   ['id', 'fileId', 'bankRef'].forEach(n => sh.getRange(2, headers.indexOf(n) + 1, sh.getMaxRows() - 1, 1).setNumberFormat('@'));
   Logger.log('Migration complete — PendingPayments sheet created.');
+}
+
+// ── Teacher changes (which teacher a student had in which month — so each month's commission goes to the right teacher) ──
+// Adds the "teacherChanges" column to Students and records the two December 2026 changes. Safe to run more than once.
+function migrateAddStudentTeacherChangesColumn() {
+  const sh = sheet(SHEET_NAMES.STUDENTS);
+  let headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+  if (headers.indexOf('teacherChanges') < 0) {
+    const insertAt = sh.getLastColumn() + 1;
+    sh.getRange(1, insertAt).setValue('teacherChanges');
+    const lastRow = sh.getLastRow();
+    if (lastRow > 1) sh.getRange(2, insertAt, lastRow - 1, 1).setValue('');
+    SpreadsheetApp.flush();
+    headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+    Logger.log('teacherChanges column added to Students.');
+  } else { Logger.log('teacherChanges column already exists.'); }
+  const col = headers.indexOf('teacherChanges') + 1, idCol = headers.indexOf('id') + 1;
+  const seed = {
+    mte01d8pdnfl: [{ from: '2026-12', teacherId: 'tp3eon', prevTeacherId: 'tp2bon' }],  // Hannah: Bon -> Eon from December 2026
+    st18: [{ from: '2026-12', teacherId: 'tp1lynn', prevTeacherId: 'tp2bon' }]           // Koh Xinya: Bon -> Lynn from December 2026
+  };
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return;
+  const ids = sh.getRange(2, idCol, lastRow - 1, 1).getValues();
+  ids.forEach(function (r, i) {
+    const k = String(r[0]);
+    if (seed[k] && !sh.getRange(i + 2, col).getValue()) {
+      sh.getRange(i + 2, col).setValue(JSON.stringify(seed[k]));
+      Logger.log('Recorded teacher change for ' + k);
+    }
+  });
+  Logger.log('Migration complete.');
 }
